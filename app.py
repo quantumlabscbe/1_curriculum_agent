@@ -61,6 +61,17 @@ uploaded = st.file_uploader(
 )
 generate = st.button("🚀 Generate Curriculum Guide", disabled=uploaded is None)
 
+# Guide is cached in session_state — Streamlit reruns the whole script on
+# every widget click, including a click on the download buttons below, so
+# without this the result section would disappear the moment you tried to
+# download it. Regenerate only on an explicit "Generate" click or a new
+# upload; downloading just re-renders the cached guide.
+if "guide_text" not in st.session_state:
+    st.session_state.guide_text = None
+    st.session_state.guide_source_id = None
+
+current_source_id = getattr(uploaded, "file_id", uploaded.name) if uploaded is not None else None
+
 if generate and uploaded is not None:
     try:
         spec_text = extract_text_from_file(uploaded.name, uploaded.getvalue())
@@ -84,6 +95,11 @@ if generate and uploaded is not None:
         st.error("No content was generated.")
         st.stop()
 
+    st.session_state.guide_text = guide_text
+    st.session_state.guide_source_id = current_source_id
+
+if st.session_state.guide_text and st.session_state.guide_source_id == current_source_id:
+    guide_text = st.session_state.guide_text
     st.success("Guide generated.")
     col1, col2 = st.columns(2)
     with col1:

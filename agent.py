@@ -10,10 +10,12 @@ upload -> guide -> export pipeline can be exercised without an API key.
 app.py is the Streamlit UI; it only imports from this module.
 """
 
+import datetime
 import io
 import os
 import re
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 try:
     import anthropic
@@ -23,6 +25,10 @@ except ImportError:
 
 try:
     import docx as _docx
+    from docx.enum.text import WD_ALIGN_PARAGRAPH as _WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement as _OxmlElement
+    from docx.oxml.ns import qn as _qn
+    from docx.shared import Inches as _Inches, Pt as _Pt, RGBColor as _RGBColor
     DOCX_AVAILABLE = True
 except ImportError:
     DOCX_AVAILABLE = False
@@ -34,9 +40,19 @@ except ImportError:
     PDF_AVAILABLE = False
 
 try:
+    from reportlab.lib.colors import HexColor as _RLHexColor
     from reportlab.lib.pagesizes import LETTER as _REPORTLAB_LETTER
-    from reportlab.lib.styles import getSampleStyleSheet as _reportlab_styles
+    from reportlab.lib.styles import (
+        ParagraphStyle as _RLParagraphStyle,
+        getSampleStyleSheet as _reportlab_styles,
+    )
+    from reportlab.lib.units import inch as _RL_INCH
+    from reportlab.lib.utils import ImageReader as _RLImageReader
+    from reportlab.pdfbase import pdfmetrics as _RLPdfMetrics
+    from reportlab.pdfbase.ttfonts import TTFont as _RLTTFont
     from reportlab.platypus import (
+        HRFlowable as _RLHRFlowable,
+        Image as _RLImage,
         ListFlowable as _RLListFlowable,
         ListItem as _RLListItem,
         Paragraph as _RLParagraph,
@@ -116,31 +132,38 @@ class ClaudeService:
 # ==========================================
 # 3. CURRICULUM AGENT
 # Master prompt, fixed. Only the "curriculum specification" swapped in at
-# the end changes per run — everything else (role, structure, 4 sections,
-# output format) is exactly the specification given for this agent.
+# the end changes per run — everything else (role, structure, required
+# sections, output format) is exactly the specification given for this
+# agent. Output must match the business-formal training-brief section set
+# used by render_guide_to_docx: Learning Objectives, Topics Covered,
+# Activities, Learning Outcomes (in that order, no other sections).
 # ==========================================
 
-MASTER_PROMPT_TEMPLATE = """Act as an expert AI Curriculum Designer and Instructional Specialist. Your task is to design a concise, high-impact learning module based on the provided curriculum specification.
+REQUIRED_SECTIONS = ["Learning Objectives", "Topics Covered", "Activities", "Learning Outcomes"]
 
-Follow these structural and pedagogical guidelines strictly:
+MASTER_PROMPT_TEMPLATE = """Act as an expert AI Curriculum Designer and Instructional Specialist. Your task is to design a concise, business-formal training session brief based on the provided curriculum specification.
 
-### [1. Module Overview & Objectives]
-- Module Title: <derive a concise title from the curriculum specification below>
-- Purpose: <1-2 sentences on what the module achieves, derived from the specification>
-- Target Audience: <derived from the specification, or a reasonable default if not stated>
+Follow this exact output structure — do not add, remove, reorder, or rename sections, and do not add overview paragraphs, tables, or any commentary outside it:
 
-### [2. Core Learning Outcomes]
-Ensure the instruction and assessments evaluate 2-4 outcomes derived from the specification's objectives and requirements. Phrase each as "Verb Phrase: explanation" (e.g. "Identify & Categorize: differentiate X from Y based on Z").
+TITLE: <a concise training session title derived from the specification>
 
-### [3. Content Breakdown to Deliver]
-Organize the delivery into three clear instructional sections:
-- Section A, Section B, Section C — each derived from the specification's content areas, with a short description of what each section covers.
+### Learning Objectives
+- <one bullet per objective, stating instructional intent — what the session aims to teach — 2 to 5 bullets>
 
-### [4. Practical Exercises & Deliverables]
-Include three hands-on student activities derived from the specification's practical/application requirements.
+### Topics Covered
+- <one bullet per major topic, each a short descriptive clause, derived from the specification's content areas>
 
-### Output Format:
-Provide a polished, clear, and scannable instructional guide ready for classroom or corporate training deployment.
+### Activities
+- <one bullet per hands-on exercise, naming the activity and briefly describing it, derived from the specification's practical/application requirements>
+
+### Learning Outcomes
+- <one bullet per outcome, stating a measurable, participant-facing result — what learners will be able to do after the session — 2 to 5 bullets>
+
+Rules:
+- Output ONLY the TITLE line and the four sections above, in that exact order. Nothing else.
+- Keep every bullet to one line, no sub-bullets, no bold/markdown emphasis inside bullets.
+- Learning Objectives and Learning Outcomes must read as distinct: Objectives describe what the session teaches; Outcomes describe what participants can measurably do afterward. Do not restate the same sentence in both.
+- Be concise — only include as many bullets as the specification actually supports. Do not pad.
 
 --- CURRICULUM SPECIFICATION ---
 {spec_text}
@@ -154,30 +177,55 @@ class CurriculumAgent:
         return MASTER_PROMPT_TEMPLATE.format(spec_text=spec_text)
 
 
+_OFFLINE_KEYWORDS = {
+    "Learning Objectives": ("audience", "goal", "objective", "aim", "purpose", "intend"),
+    "Activities": ("lab", "exercise", "activity", "hands-on", "hands on", "workshop", "practice", "project"),
+    "Learning Outcomes": ("outcome", "able to", "will be able", "demonstrate", "assessment", "evaluate"),
+}
+_OFFLINE_MAX_BULLETS = 6
+
+
+def _bucket_offline_line(line: str) -> str:
+    """Keyword heuristic bucketing a raw spec line into one of the four
+    required sections — defaults to Topics Covered, since most spec lines
+    describe content areas rather than intent/activities/outcomes."""
+    lowered = line.lower()
+    for section, keywords in _OFFLINE_KEYWORDS.items():
+        if any(kw in lowered for kw in keywords):
+            return section
+    return "Topics Covered"
+
+
 def generate_offline_guide(spec_text: str) -> str:
     """Deterministic, non-LLM fallback matching the master prompt's section
     template, for testing/demoing the upload -> guide -> export pipeline
-    without an API key. Heuristic only — not a substitute for real
-    generation, and clearly labeled as such."""
-    first_line = spec_text.strip().splitlines()[0][:80] if spec_text.strip() else "Untitled Module"
-    return (
-        "> ⚠️ OFFLINE MODE — this guide was assembled heuristically without calling Claude, "
-        "for testing the export pipeline only. Turn off Offline Mode and add a live API key for "
-        "real instructional design.\n\n"
-        "### [1. Module Overview & Objectives]\n"
-        f"- Module Title: {first_line}\n"
-        "- Purpose: *(offline mode does not synthesize this — see the raw spec in Section A below)*\n"
-        "- Target Audience: *(offline mode does not synthesize this — see the raw spec in Section A below)*\n\n"
-        "### [2. Core Learning Outcomes]\n"
-        "- *(offline mode placeholder — connect a live API key for real outcomes)*\n\n"
-        "### [3. Content Breakdown to Deliver]\n"
-        "**Section A**: Raw spec content, unprocessed since no LLM was called:\n\n"
-        f"{spec_text.strip()}\n\n"
-        "**Section B**: *(offline mode placeholder)*\n\n"
-        "**Section C**: *(offline mode placeholder)*\n\n"
-        "### [4. Practical Exercises & Deliverables]\n"
-        "- *(offline mode placeholder — connect a live API key for real exercises)*\n"
-    )
+    without an API key. Buckets the uploaded spec's own lines into the four
+    required sections via simple keyword heuristics, so the exported guide
+    reflects the actual uploaded content rather than static filler. Only
+    falls back to a placeholder for a section with no matching lines.
+    Heuristic only — not a substitute for real generation."""
+    lines = [
+        re.sub(r"^[-*•\d.\)\s]+", "", raw).strip()
+        for raw in spec_text.strip().splitlines()
+    ]
+    lines = [line for line in lines if line]
+
+    title = lines[0][:80] if lines else "Untitled Training Session"
+    body_lines = lines[1:]
+
+    sections: Dict[str, List[str]] = {name: [] for name in REQUIRED_SECTIONS}
+    for line in body_lines:
+        sections[_bucket_offline_line(line)].append(line[:200])
+
+    parts = [f"TITLE: {title}\n"]
+    for name in REQUIRED_SECTIONS:
+        parts.append(f"### {name}")
+        bullets = sections[name][:_OFFLINE_MAX_BULLETS]
+        if not bullets:
+            bullets = [f"(offline mode — no spec content matched '{name}'; connect a live API key for real content)"]
+        parts.extend(f"- {b}" for b in bullets)
+        parts.append("")
+    return "\n".join(parts)
 
 
 # ==========================================
@@ -187,85 +235,337 @@ def generate_offline_guide(spec_text: str) -> str:
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _ITALIC_RE = re.compile(r"\*(.+?)\*")
 
+# ---- Brand constants for the .docx / .pdf training-brief layout ----
+_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+_LOGO_EXTENSIONS = ("png", "jpg", "jpeg")
+_LOGO_WIDTH_IN = 1.8
 
-def render_guide_to_docx(guide_markdown: str) -> bytes:
-    """Renders a CurriculumAgent-style markdown guide (### headings,
-    '- ' bullets, '**bold**', '> blockquote') into a .docx file."""
+
+def _resolve_logo_path() -> Optional[str]:
+    """Finds the brand logo in assets/, whichever image format it was
+    dropped in (png/jpg/jpeg), so swapping the file never needs a code
+    change. Returns None if no logo file is present yet."""
+    for ext in _LOGO_EXTENSIONS:
+        candidate = os.path.join(_ASSETS_DIR, f"logo.{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+_TAGLINE_PLACEHOLDER = "[Company tagline placeholder]"
+_DEFAULT_SUBTITLE = "Training Session Brief"
+_CONTACT_PLACEHOLDER = "[Name] · [email] · [phone]"
+
+_NAVY_HEX = "1A3D6D"
+_DARK_GRAY_HEX = "222222"
+_GRAY_HEX = "6E6E6E"
+_LIGHT_GRAY_HEX = "CCCCCC"
+
+
+def _parse_training_brief_markdown(guide_markdown: str) -> Dict[str, Any]:
+    """Parses the CurriculumAgent output format ('TITLE: ...' line plus
+    '### <Section>' / '- bullet' blocks) into a title + ordered bullets per
+    REQUIRED_SECTIONS. Unrecognized sections are dropped — the training
+    brief format allows only the four required sections."""
+    title = "Untitled Training Session"
+    sections: Dict[str, List[str]] = {name: [] for name in REQUIRED_SECTIONS}
+    current: Optional[str] = None
+
+    for raw_line in guide_markdown.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.upper().startswith("TITLE:"):
+            title = line.split(":", 1)[1].strip() or title
+            current = None
+            continue
+        if line.startswith("#"):
+            heading = line.lstrip("#").strip(" []")
+            matched = next((s for s in REQUIRED_SECTIONS if s.lower() == heading.lower()), None)
+            current = matched
+            continue
+        if line.startswith("- ") and current:
+            bullet = _BOLD_RE.sub(r"\1", line[2:].strip())
+            bullet = _ITALIC_RE.sub(r"\1", bullet)
+            if bullet:
+                sections[current].append(bullet)
+
+    return {"title": title, "sections": sections}
+
+
+def _set_paragraph_border(paragraph, **edges) -> None:
+    """Adds thin borders to a paragraph via OXML (python-docx has no direct
+    API for this). edges keys are 'top'/'bottom', values are
+    {'color': hex, 'sz': eighths-of-a-point, 'space': pt}."""
+    pPr = paragraph._p.get_or_add_pPr()
+    pBdr = pPr.find(_qn("w:pBdr"))
+    if pBdr is None:
+        pBdr = _OxmlElement("w:pBdr")
+        pPr.append(pBdr)
+    for edge, spec in edges.items():
+        el = _OxmlElement(f"w:{edge}")
+        el.set(_qn("w:val"), "single")
+        el.set(_qn("w:sz"), str(spec.get("sz", 6)))
+        el.set(_qn("w:space"), str(spec.get("space", 1)))
+        el.set(_qn("w:color"), spec.get("color", "000000"))
+        pBdr.append(el)
+
+
+def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) -> bytes:
+    """Renders a CurriculumAgent guide into the fixed business-formal
+    training-brief .docx layout: logo/tagline masthead, navy title, a
+    hand-fillable Duration line, the four required sections (Learning
+    Objectives / Topics Covered / Activities / Learning Outcomes) as
+    hanging-indent bullets, and a running footer with copyright + contact
+    placeholder. US Letter, 0.75in margins throughout."""
     if not DOCX_AVAILABLE:
         raise RuntimeError("python-docx is not installed — cannot generate a .docx file.")
 
+    parsed = _parse_training_brief_markdown(guide_markdown)
+    navy = _RGBColor.from_string(_NAVY_HEX)
+    dark_gray = _RGBColor.from_string(_DARK_GRAY_HEX)
+    gray = _RGBColor.from_string(_GRAY_HEX)
+
     doc = _docx.Document()
 
-    def add_markdown_paragraph(text: str, style: Optional[str] = None):
-        p = doc.add_paragraph(style=style)
-        pos = 0
-        for m in _BOLD_RE.finditer(text):
-            if m.start() > pos:
-                p.add_run(text[pos:m.start()])
-            p.add_run(m.group(1)).bold = True
-            pos = m.end()
-        if pos < len(text):
-            p.add_run(text[pos:])
-        return p
+    section = doc.sections[0]
+    section.page_width = _Inches(8.5)
+    section.page_height = _Inches(11)
+    section.left_margin = section.right_margin = _Inches(0.75)
+    section.top_margin = section.bottom_margin = _Inches(0.75)
 
-    for line in guide_markdown.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("### "):
-            doc.add_heading(stripped[4:].strip(" []"), level=2)
-        elif stripped.startswith("> "):
-            add_markdown_paragraph(stripped[2:]).italic = True
-        elif stripped.startswith("- "):
-            add_markdown_paragraph(stripped[2:], style="List Bullet")
+    normal = doc.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = _Pt(10)
+
+    # ---- Masthead: logo, tagline, title, subtitle, rule ----
+    logo_path = _resolve_logo_path()
+    if logo_path:
+        logo_p = doc.add_paragraph()
+        logo_p.alignment = _WD_ALIGN_PARAGRAPH.LEFT
+        logo_p.paragraph_format.space_after = _Pt(2)
+        logo_p.add_run().add_picture(logo_path, width=_Inches(_LOGO_WIDTH_IN))
+    else:
+        logo_p = doc.add_paragraph()
+        logo_p.paragraph_format.space_after = _Pt(2)
+        run = logo_p.add_run("[Company logo — place a logo.png/.jpg in assets/]")
+        run.font.size = _Pt(9)
+        run.font.color.rgb = gray
+        run.italic = True
+
+    tagline_p = doc.add_paragraph()
+    tagline_p.paragraph_format.space_before = _Pt(0)
+    tagline_p.paragraph_format.space_after = _Pt(10)
+    tagline_run = tagline_p.add_run(_TAGLINE_PLACEHOLDER)
+    tagline_run.italic = True
+    tagline_run.font.size = _Pt(8.5)
+    tagline_run.font.color.rgb = gray
+
+    title_p = doc.add_paragraph()
+    title_p.paragraph_format.space_before = _Pt(0)
+    title_p.paragraph_format.space_after = _Pt(2)
+    title_run = title_p.add_run(parsed["title"].upper())
+    title_run.bold = True
+    title_run.font.size = _Pt(20)
+    title_run.font.color.rgb = navy
+    title_run.font.name = "Calibri"
+
+    subtitle_p = doc.add_paragraph()
+    subtitle_p.paragraph_format.space_before = _Pt(0)
+    subtitle_p.paragraph_format.space_after = _Pt(6)
+    subtitle_run = subtitle_p.add_run(subtitle)
+    subtitle_run.italic = True
+    subtitle_run.font.size = _Pt(11)
+    subtitle_run.font.color.rgb = gray
+
+    rule_p = doc.add_paragraph()
+    rule_p.paragraph_format.space_before = _Pt(0)
+    rule_p.paragraph_format.space_after = _Pt(12)
+    rule_p.paragraph_format.line_spacing = _Pt(1)
+    rule_run = rule_p.add_run("")
+    rule_run.font.size = _Pt(1)
+    _set_paragraph_border(rule_p, bottom={"color": _NAVY_HEX, "sz": 8, "space": 1})
+
+    # ---- Duration field: single labeled line, no table ----
+    duration_p = doc.add_paragraph()
+    duration_p.paragraph_format.space_before = _Pt(0)
+    duration_p.paragraph_format.space_after = _Pt(16)
+    label_run = duration_p.add_run("Duration: ")
+    label_run.bold = True
+    label_run.font.size = _Pt(11)
+    label_run.font.color.rgb = navy
+    blank_run = duration_p.add_run("_" * 40)
+    blank_run.font.size = _Pt(11)
+    blank_run.font.color.rgb = dark_gray
+
+    # ---- Sections ----
+    def add_section_heading(text: str):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = _Pt(14)
+        p.paragraph_format.space_after = _Pt(6)
+        run = p.add_run(text)
+        run.bold = True
+        run.font.size = _Pt(12)
+        run.font.color.rgb = navy
+        run.font.name = "Calibri"
+        _set_paragraph_border(p, bottom={"color": _NAVY_HEX, "sz": 6, "space": 3})
+
+    def add_bullet(text: str):
+        p = doc.add_paragraph()
+        pf = p.paragraph_format
+        pf.left_indent = _Inches(0.25)
+        pf.first_line_indent = _Inches(-0.25)
+        pf.space_before = _Pt(0)
+        pf.space_after = _Pt(6)
+        pf.line_spacing = 1.15
+        run = p.add_run("•  " + text)
+        run.font.name = "Calibri"
+        run.font.size = _Pt(10)
+        run.font.color.rgb = dark_gray
+
+    for name in REQUIRED_SECTIONS:
+        add_section_heading(name)
+        bullets = parsed["sections"].get(name) or []
+        if not bullets:
+            add_bullet("(none provided)")
         else:
-            add_markdown_paragraph(stripped)
+            for bullet in bullets:
+                add_bullet(bullet)
+
+    # ---- Footer: top border, centered copyright + contact placeholder ----
+    footer = section.footer
+    footer_p = footer.paragraphs[0]
+    footer_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
+    footer_p.paragraph_format.space_before = _Pt(4)
+    _set_paragraph_border(footer_p, top={"color": _LIGHT_GRAY_HEX, "sz": 4, "space": 4})
+    copyright_run = footer_p.add_run(f"© {datetime.date.today().year} Big B Labs. All rights reserved.")
+    copyright_run.font.size = _Pt(8)
+    copyright_run.font.color.rgb = gray
+
+    contact_p = footer.add_paragraph()
+    contact_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
+    contact_p.paragraph_format.space_before = _Pt(0)
+    contact_run = contact_p.add_run(_CONTACT_PLACEHOLDER)
+    contact_run.italic = True
+    contact_run.font.size = _Pt(8)
+    contact_run.font.color.rgb = gray
 
     buffer = io.BytesIO()
     doc.save(buffer)
     return buffer.getvalue()
 
 
-def render_guide_to_pdf(guide_markdown: str) -> bytes:
-    """Renders a CurriculumAgent-style markdown guide into a .pdf file."""
+# ReportLab only ships the 14 standard PDF fonts (no Calibri), so the PDF
+# would otherwise fall back to Helvetica while the .docx uses Calibri —
+# the two outputs would visibly differ. Register the real Calibri TTFs when
+# present on the machine so both formats render with the same typeface;
+# fall back to Helvetica silently if Calibri isn't installed (e.g. non-Windows).
+_PDF_FONT_DIRS = [os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"), "/usr/share/fonts/truetype/msttcorefonts", "/Library/Fonts"]
+_PDF_FONT_REGULAR = "Helvetica"
+_PDF_FONT_BOLD = "Helvetica-Bold"
+_PDF_FONT_ITALIC = "Helvetica-Oblique"
+_pdf_fonts_registered = False
+
+
+def _register_pdf_fonts() -> None:
+    global _PDF_FONT_REGULAR, _PDF_FONT_BOLD, _PDF_FONT_ITALIC, _pdf_fonts_registered
+    if _pdf_fonts_registered:
+        return
+    _pdf_fonts_registered = True
+    for folder in _PDF_FONT_DIRS:
+        regular, bold, italic = (os.path.join(folder, n) for n in ("calibri.ttf", "calibrib.ttf", "calibrii.ttf"))
+        if os.path.isfile(regular) and os.path.isfile(bold) and os.path.isfile(italic):
+            try:
+                _RLPdfMetrics.registerFont(_RLTTFont("Calibri", regular))
+                _RLPdfMetrics.registerFont(_RLTTFont("Calibri-Bold", bold))
+                _RLPdfMetrics.registerFont(_RLTTFont("Calibri-Italic", italic))
+                _RLPdfMetrics.registerFontFamily(
+                    "Calibri", normal="Calibri", bold="Calibri-Bold",
+                    italic="Calibri-Italic", boldItalic="Calibri-Bold",
+                )
+                _PDF_FONT_REGULAR, _PDF_FONT_BOLD, _PDF_FONT_ITALIC = "Calibri", "Calibri-Bold", "Calibri-Italic"
+            except Exception:
+                pass
+            return
+
+
+def render_guide_to_pdf(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) -> bytes:
+    """Renders a CurriculumAgent guide into the same business-formal
+    training-brief layout as render_guide_to_docx: logo/tagline masthead,
+    navy title, a Duration line, the four required sections as bullets,
+    and a running footer with copyright + contact placeholder on every
+    page. US Letter, 0.75in margins throughout."""
     if not REPORTLAB_AVAILABLE:
         raise RuntimeError("reportlab is not installed — cannot generate a .pdf file.")
 
-    def to_markup(text: str) -> str:
-        text = _BOLD_RE.sub(r"<b>\1</b>", text)
-        return _ITALIC_RE.sub(r"<i>\1</i>", text)
+    _register_pdf_fonts()
+    parsed = _parse_training_brief_markdown(guide_markdown)
+    navy = _RLHexColor(f"#{_NAVY_HEX}")
+    dark_gray = _RLHexColor(f"#{_DARK_GRAY_HEX}")
+    gray = _RLHexColor(f"#{_GRAY_HEX}")
+    light_gray = _RLHexColor(f"#{_LIGHT_GRAY_HEX}")
 
-    styles = _reportlab_styles()
+    base = _reportlab_styles()["Normal"]
+    tagline_style = _RLParagraphStyle("BriefTagline", parent=base, fontName=_PDF_FONT_ITALIC, fontSize=8.5, textColor=gray, spaceAfter=10, leading=11)
+    title_style = _RLParagraphStyle("BriefTitle", parent=base, fontName=_PDF_FONT_BOLD, fontSize=20, textColor=navy, spaceAfter=2, leading=24)
+    subtitle_style = _RLParagraphStyle("BriefSubtitle", parent=base, fontName=_PDF_FONT_ITALIC, fontSize=11, textColor=gray, spaceAfter=6, leading=14)
+    duration_style = _RLParagraphStyle("BriefDuration", parent=base, fontName=_PDF_FONT_REGULAR, fontSize=11, textColor=dark_gray, spaceAfter=16, leading=14)
+    heading_style = _RLParagraphStyle("BriefHeading", parent=base, fontName=_PDF_FONT_BOLD, fontSize=12, textColor=navy, spaceBefore=14, spaceAfter=4, leading=15)
+    bullet_style = _RLParagraphStyle("BriefBullet", parent=base, fontName=_PDF_FONT_REGULAR, fontSize=10, textColor=dark_gray, spaceAfter=6, leading=13, leftIndent=18, firstLineIndent=-18)
+
+    margin = 0.75 * _RL_INCH
     buffer = io.BytesIO()
-    doc = _RLSimpleDocTemplate(buffer, pagesize=_REPORTLAB_LETTER)
+    doc = _RLSimpleDocTemplate(
+        buffer, pagesize=_REPORTLAB_LETTER,
+        leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=margin,
+    )
     story: List[Any] = []
-    bullets: List[str] = []
 
-    def flush_bullets():
-        if bullets:
-            story.append(_RLListFlowable(
-                [_RLListItem(_RLParagraph(to_markup(b), styles["Normal"])) for b in bullets],
-                bulletType="bullet",
-            ))
-            bullets.clear()
-        story.append(_RLSpacer(1, 6))
+    # ---- Masthead: logo, tagline, title, subtitle, rule ----
+    logo_path = _resolve_logo_path()
+    if logo_path:
+        try:
+            reader = _RLImageReader(logo_path)
+            iw, ih = reader.getSize()
+            target_w = _LOGO_WIDTH_IN * _RL_INCH
+            story.append(_RLImage(logo_path, width=target_w, height=target_w * (ih / iw)))
+            story.append(_RLSpacer(1, 2))
+        except Exception:
+            story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), tagline_style))
+    else:
+        story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), tagline_style))
 
-    for line in guide_markdown.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("### "):
-            flush_bullets()
-            story.append(_RLParagraph(to_markup(stripped[4:].strip(" []")), styles["Heading2"]))
-        elif stripped.startswith("> "):
-            flush_bullets()
-            story.append(_RLParagraph(to_markup(stripped[2:]), styles["Italic"]))
-        elif stripped.startswith("- "):
-            bullets.append(stripped[2:])
-        else:
-            flush_bullets()
-            story.append(_RLParagraph(to_markup(stripped), styles["Normal"]))
-    flush_bullets()
+    story.append(_RLParagraph(_xml_escape(_TAGLINE_PLACEHOLDER), tagline_style))
+    story.append(_RLParagraph(_xml_escape(parsed["title"].upper()), title_style))
+    story.append(_RLParagraph(_xml_escape(subtitle), subtitle_style))
+    story.append(_RLHRFlowable(width="100%", thickness=1, color=navy, spaceBefore=0, spaceAfter=12))
 
-    doc.build(story)
+    # ---- Duration field: single labeled line, no table ----
+    story.append(_RLParagraph(
+        f'<font color="#{_NAVY_HEX}"><b>Duration: </b></font>' + "_" * 40,
+        duration_style,
+    ))
+
+    # ---- Sections ----
+    for name in REQUIRED_SECTIONS:
+        story.append(_RLParagraph(_xml_escape(name), heading_style))
+        story.append(_RLHRFlowable(width="100%", thickness=0.75, color=navy, spaceBefore=0, spaceAfter=8))
+        bullets = parsed["sections"].get(name) or ["(none provided)"]
+        for bullet in bullets:
+            story.append(_RLParagraph("•  " + _xml_escape(bullet), bullet_style))
+
+    # ---- Footer: drawn on every page (canvas, not a flowable) ----
+    def draw_footer(canvas, _doc):
+        canvas.saveState()
+        page_w, _page_h = _REPORTLAB_LETTER
+        line_y = 0.55 * _RL_INCH
+        canvas.setStrokeColor(light_gray)
+        canvas.setLineWidth(0.5)
+        canvas.line(margin, line_y, page_w - margin, line_y)
+        canvas.setFillColor(gray)
+        canvas.setFont(_PDF_FONT_REGULAR, 8)
+        canvas.drawCentredString(page_w / 2, line_y - 12, f"© {datetime.date.today().year} Big B Labs. All rights reserved.")
+        canvas.setFont(_PDF_FONT_ITALIC, 8)
+        canvas.drawCentredString(page_w / 2, line_y - 24, _CONTACT_PLACEHOLDER)
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
     return buffer.getvalue()
