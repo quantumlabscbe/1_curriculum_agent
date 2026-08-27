@@ -41,6 +41,7 @@ except ImportError:
 
 try:
     from reportlab.lib.colors import HexColor as _RLHexColor
+    from reportlab.lib.enums import TA_CENTER as _RL_TA_CENTER
     from reportlab.lib.pagesizes import LETTER as _REPORTLAB_LETTER
     from reportlab.lib.styles import (
         ParagraphStyle as _RLParagraphStyle,
@@ -250,9 +251,7 @@ def _resolve_logo_path() -> Optional[str]:
         if os.path.isfile(candidate):
             return candidate
     return None
-_TAGLINE_PLACEHOLDER = "[Company tagline placeholder]"
 _DEFAULT_SUBTITLE = "Training Session Brief"
-_CONTACT_PLACEHOLDER = "[Name] · [email] · [phone]"
 
 _NAVY_HEX = "1A3D6D"
 _DARK_GRAY_HEX = "222222"
@@ -309,13 +308,19 @@ def _set_paragraph_border(paragraph, **edges) -> None:
         pBdr.append(el)
 
 
-def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) -> bytes:
+def render_guide_to_docx(
+    guide_markdown: str,
+    subtitle: str = _DEFAULT_SUBTITLE,
+    duration: Optional[str] = None,
+    audience: Optional[str] = None,
+) -> bytes:
     """Renders a CurriculumAgent guide into the fixed business-formal
-    training-brief .docx layout: logo/tagline masthead, navy title, a
-    hand-fillable Duration line, the four required sections (Learning
-    Objectives / Topics Covered / Activities / Learning Outcomes) as
-    hanging-indent bullets, and a running footer with copyright + contact
-    placeholder. US Letter, 0.75in margins throughout."""
+    training-brief .docx layout: centered logo masthead, navy title, Target
+    Audience and Duration lines (populated from `audience`/`duration` when
+    given, otherwise a hand-fillable blank), the four required sections
+    (Learning Objectives / Topics Covered / Activities / Learning Outcomes)
+    as hanging-indent bullets, and a running footer with copyright. US
+    Letter, 0.75in margins throughout."""
     if not DOCX_AVAILABLE:
         raise RuntimeError("python-docx is not installed — cannot generate a .docx file.")
 
@@ -336,28 +341,21 @@ def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE)
     normal.font.name = "Calibri"
     normal.font.size = _Pt(10)
 
-    # ---- Masthead: logo, tagline, title, subtitle, rule ----
+    # ---- Masthead: logo, title, subtitle, rule ----
     logo_path = _resolve_logo_path()
     if logo_path:
         logo_p = doc.add_paragraph()
-        logo_p.alignment = _WD_ALIGN_PARAGRAPH.LEFT
-        logo_p.paragraph_format.space_after = _Pt(2)
+        logo_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
+        logo_p.paragraph_format.space_after = _Pt(8)
         logo_p.add_run().add_picture(logo_path, width=_Inches(_LOGO_WIDTH_IN))
     else:
         logo_p = doc.add_paragraph()
-        logo_p.paragraph_format.space_after = _Pt(2)
+        logo_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
+        logo_p.paragraph_format.space_after = _Pt(8)
         run = logo_p.add_run("[Company logo — place a logo.png/.jpg in assets/]")
         run.font.size = _Pt(9)
         run.font.color.rgb = gray
         run.italic = True
-
-    tagline_p = doc.add_paragraph()
-    tagline_p.paragraph_format.space_before = _Pt(0)
-    tagline_p.paragraph_format.space_after = _Pt(10)
-    tagline_run = tagline_p.add_run(_TAGLINE_PLACEHOLDER)
-    tagline_run.italic = True
-    tagline_run.font.size = _Pt(8.5)
-    tagline_run.font.color.rgb = gray
 
     title_p = doc.add_paragraph()
     title_p.paragraph_format.space_before = _Pt(0)
@@ -384,17 +382,22 @@ def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE)
     rule_run.font.size = _Pt(1)
     _set_paragraph_border(rule_p, bottom={"color": _NAVY_HEX, "sz": 8, "space": 1})
 
-    # ---- Duration field: single labeled line, no table ----
-    duration_p = doc.add_paragraph()
-    duration_p.paragraph_format.space_before = _Pt(0)
-    duration_p.paragraph_format.space_after = _Pt(16)
-    label_run = duration_p.add_run("Duration: ")
-    label_run.bold = True
-    label_run.font.size = _Pt(11)
-    label_run.font.color.rgb = navy
-    blank_run = duration_p.add_run("_" * 40)
-    blank_run.font.size = _Pt(11)
-    blank_run.font.color.rgb = dark_gray
+    # ---- Target Audience + Duration fields: labeled lines, populated from
+    # the caller when known, otherwise a hand-fillable blank ----
+    def add_meta_line(label: str, value: Optional[str], space_after_pt: int) -> None:
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = _Pt(0)
+        p.paragraph_format.space_after = _Pt(space_after_pt)
+        label_run = p.add_run(f"{label}: ")
+        label_run.bold = True
+        label_run.font.size = _Pt(11)
+        label_run.font.color.rgb = navy
+        value_run = p.add_run(value if value else "_" * 40)
+        value_run.font.size = _Pt(11)
+        value_run.font.color.rgb = dark_gray
+
+    add_meta_line("Target Audience", audience, space_after_pt=6)
+    add_meta_line("Duration", duration, space_after_pt=16)
 
     # ---- Sections ----
     def add_section_heading(text: str):
@@ -430,7 +433,7 @@ def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE)
             for bullet in bullets:
                 add_bullet(bullet)
 
-    # ---- Footer: top border, centered copyright + contact placeholder ----
+    # ---- Footer: top border, centered copyright ----
     footer = section.footer
     footer_p = footer.paragraphs[0]
     footer_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
@@ -439,14 +442,6 @@ def render_guide_to_docx(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE)
     copyright_run = footer_p.add_run(f"© {datetime.date.today().year} Big B Labs. All rights reserved.")
     copyright_run.font.size = _Pt(8)
     copyright_run.font.color.rgb = gray
-
-    contact_p = footer.add_paragraph()
-    contact_p.alignment = _WD_ALIGN_PARAGRAPH.CENTER
-    contact_p.paragraph_format.space_before = _Pt(0)
-    contact_run = contact_p.add_run(_CONTACT_PLACEHOLDER)
-    contact_run.italic = True
-    contact_run.font.size = _Pt(8)
-    contact_run.font.color.rgb = gray
 
     buffer = io.BytesIO()
     doc.save(buffer)
@@ -487,12 +482,18 @@ def _register_pdf_fonts() -> None:
             return
 
 
-def render_guide_to_pdf(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) -> bytes:
+def render_guide_to_pdf(
+    guide_markdown: str,
+    subtitle: str = _DEFAULT_SUBTITLE,
+    duration: Optional[str] = None,
+    audience: Optional[str] = None,
+) -> bytes:
     """Renders a CurriculumAgent guide into the same business-formal
-    training-brief layout as render_guide_to_docx: logo/tagline masthead,
-    navy title, a Duration line, the four required sections as bullets,
-    and a running footer with copyright + contact placeholder on every
-    page. US Letter, 0.75in margins throughout."""
+    training-brief layout as render_guide_to_docx: centered logo masthead,
+    navy title, Target Audience and Duration lines (populated from
+    `audience`/`duration` when given, otherwise a hand-fillable blank), the
+    four required sections as bullets, and a running footer with copyright
+    on every page. US Letter, 0.75in margins throughout."""
     if not REPORTLAB_AVAILABLE:
         raise RuntimeError("reportlab is not installed — cannot generate a .pdf file.")
 
@@ -504,12 +505,17 @@ def render_guide_to_pdf(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) 
     light_gray = _RLHexColor(f"#{_LIGHT_GRAY_HEX}")
 
     base = _reportlab_styles()["Normal"]
-    tagline_style = _RLParagraphStyle("BriefTagline", parent=base, fontName=_PDF_FONT_ITALIC, fontSize=8.5, textColor=gray, spaceAfter=10, leading=11)
+    placeholder_style = _RLParagraphStyle("BriefLogoPlaceholder", parent=base, fontName=_PDF_FONT_ITALIC, fontSize=8.5, textColor=gray, spaceAfter=8, leading=11, alignment=_RL_TA_CENTER)
     title_style = _RLParagraphStyle("BriefTitle", parent=base, fontName=_PDF_FONT_BOLD, fontSize=20, textColor=navy, spaceAfter=2, leading=24)
     subtitle_style = _RLParagraphStyle("BriefSubtitle", parent=base, fontName=_PDF_FONT_ITALIC, fontSize=11, textColor=gray, spaceAfter=6, leading=14)
-    duration_style = _RLParagraphStyle("BriefDuration", parent=base, fontName=_PDF_FONT_REGULAR, fontSize=11, textColor=dark_gray, spaceAfter=16, leading=14)
+    meta_style = _RLParagraphStyle("BriefMeta", parent=base, fontName=_PDF_FONT_REGULAR, fontSize=11, textColor=dark_gray, spaceAfter=6, leading=14)
+    duration_style = _RLParagraphStyle("BriefDuration", parent=meta_style, spaceAfter=16)
     heading_style = _RLParagraphStyle("BriefHeading", parent=base, fontName=_PDF_FONT_BOLD, fontSize=12, textColor=navy, spaceBefore=14, spaceAfter=4, leading=15)
     bullet_style = _RLParagraphStyle("BriefBullet", parent=base, fontName=_PDF_FONT_REGULAR, fontSize=10, textColor=dark_gray, spaceAfter=6, leading=13, leftIndent=18, firstLineIndent=-18)
+
+    def meta_line(label: str, value: Optional[str], style) -> Any:
+        text = _xml_escape(value) if value else "_" * 40
+        return _RLParagraph(f'<font color="#{_NAVY_HEX}"><b>{label}: </b></font>' + text, style)
 
     margin = 0.75 * _RL_INCH
     buffer = io.BytesIO()
@@ -519,30 +525,29 @@ def render_guide_to_pdf(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) 
     )
     story: List[Any] = []
 
-    # ---- Masthead: logo, tagline, title, subtitle, rule ----
+    # ---- Masthead: logo, title, subtitle, rule ----
     logo_path = _resolve_logo_path()
     if logo_path:
         try:
             reader = _RLImageReader(logo_path)
             iw, ih = reader.getSize()
             target_w = _LOGO_WIDTH_IN * _RL_INCH
-            story.append(_RLImage(logo_path, width=target_w, height=target_w * (ih / iw)))
-            story.append(_RLSpacer(1, 2))
+            logo_img = _RLImage(logo_path, width=target_w, height=target_w * (ih / iw))
+            logo_img.hAlign = "CENTER"
+            story.append(logo_img)
+            story.append(_RLSpacer(1, 8))
         except Exception:
-            story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), tagline_style))
+            story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), placeholder_style))
     else:
-        story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), tagline_style))
+        story.append(_RLParagraph(_xml_escape("[Company logo — place a logo.png/.jpg in assets/]"), placeholder_style))
 
-    story.append(_RLParagraph(_xml_escape(_TAGLINE_PLACEHOLDER), tagline_style))
     story.append(_RLParagraph(_xml_escape(parsed["title"].upper()), title_style))
     story.append(_RLParagraph(_xml_escape(subtitle), subtitle_style))
     story.append(_RLHRFlowable(width="100%", thickness=1, color=navy, spaceBefore=0, spaceAfter=12))
 
-    # ---- Duration field: single labeled line, no table ----
-    story.append(_RLParagraph(
-        f'<font color="#{_NAVY_HEX}"><b>Duration: </b></font>' + "_" * 40,
-        duration_style,
-    ))
+    # ---- Target Audience + Duration fields ----
+    story.append(meta_line("Target Audience", audience, meta_style))
+    story.append(meta_line("Duration", duration, duration_style))
 
     # ---- Sections ----
     for name in REQUIRED_SECTIONS:
@@ -563,8 +568,6 @@ def render_guide_to_pdf(guide_markdown: str, subtitle: str = _DEFAULT_SUBTITLE) 
         canvas.setFillColor(gray)
         canvas.setFont(_PDF_FONT_REGULAR, 8)
         canvas.drawCentredString(page_w / 2, line_y - 12, f"© {datetime.date.today().year} Big B Labs. All rights reserved.")
-        canvas.setFont(_PDF_FONT_ITALIC, 8)
-        canvas.drawCentredString(page_w / 2, line_y - 24, _CONTACT_PLACEHOLDER)
         canvas.restoreState()
 
     doc.build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
